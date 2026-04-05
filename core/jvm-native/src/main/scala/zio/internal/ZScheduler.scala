@@ -40,6 +40,7 @@ private final class ZScheduler(autoBlocking: Boolean) extends Executor { parent 
   private[this] val idle            = new ConcurrentLinkedQueue[ZScheduler.Worker]()
   private[this] val globalLocations = makeLocations()
   private[this] val state           = new AtomicInteger(poolSize << 16)
+  private[this] val unparkCounter   = new AtomicInteger(0)
   private[this] val workers         = Array.ofDim[ZScheduler.Worker](poolSize)
 
   @volatile private[this] var blockingLocations: Set[Trace] = Set.empty
@@ -153,10 +154,8 @@ private final class ZScheduler(autoBlocking: Boolean) extends Executor { parent 
       } else if (!worker.localQueue.offer(runnable)) {
         handleFullWorkerQueue(worker, runnable)
       } else ()
-      if (!idle.isEmpty) {
-        val currentState = state.get
-        maybeUnparkWorker(currentState)
-      }
+      val currentState = state.get
+      maybeUnparkWorker(currentState)
       true
     }
   }
@@ -400,9 +399,7 @@ private final class ZScheduler(autoBlocking: Boolean) extends Executor { parent 
             if (searching) {
               searching = false
               val currentState = state.decrementAndGet()
-              if (!globalQueue.isEmpty) {
-                maybeUnparkWorker(currentState)
-              }
+              maybeUnparkWorker(currentState)
             }
             currentRunnable = runnable
             runnable.run()
@@ -441,6 +438,7 @@ private final class ZScheduler(autoBlocking: Boolean) extends Executor { parent 
               workers(idx) = worker
               worker.blocking = false
               worker.active = true
+              unparkCounter.set(0)
               LockSupport.unpark(worker)
             }
           }
@@ -449,6 +447,8 @@ private final class ZScheduler(autoBlocking: Boolean) extends Executor { parent 
     }
 
   private def maybeUnparkWorker(currentState: Int): Unit = {
+    val count = unparkCounter.incrementAndGet()
+    if (count % 2 != 0 && count != 1) return
     val currentSearching = currentState & 0xffff
     val currentActive    = (currentState & 0xffff0000) >> 16
     if (currentActive != poolSize && currentSearching == 0) {
